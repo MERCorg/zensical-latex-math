@@ -44,6 +44,10 @@ _SVG_ID_REF_RE = re.compile(r"""\b(xlink:href|href)=(['"])#(?P<id>[^'"]+)\2""")
 # See the README.md
 _MATH_FONT_PT = 14.0
 
+# Line width that wrapping content (e.g. algorithms) is typeset at, roughly
+# the width of the page's content column at the base font size.
+_TEXT_WIDTH_PT = 600
+
 _SVG_DIM_RE = re.compile(r"""\b(width|height)=(['"])([\d.]+)pt\2""")
 
 
@@ -92,6 +96,7 @@ def _render_to_svg(
 
     env = r"""\documentclass{article}
 \usepackage{amsmath,amssymb}
+\setlength{\textwidth}{%spt}
 \usepackage[active,tightpage,align=middle]{preview}
 %s
 \begin{document}
@@ -102,7 +107,7 @@ def _render_to_svg(
 \end{preview}
 \end{document}
     """
-    tex = env % (pdflatex_preamble, _MATH_FONT_PT, _MATH_FONT_PT, tex_body)
+    tex = env % (_TEXT_WIDTH_PT, pdflatex_preamble, _MATH_FONT_PT, _MATH_FONT_PT, tex_body)
 
     os.makedirs(build_dir, exist_ok=True)
     tex_file = os.path.join(build_dir, basename + ".tex")
