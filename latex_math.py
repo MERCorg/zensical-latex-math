@@ -3,8 +3,12 @@ import html
 import logging
 import os
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from re import Match, Pattern
 from typing import Any
@@ -28,7 +32,13 @@ logger = logging.getLogger("mkdocs.plugins.latex_math")
 class LatexMathConfig:
     latex_path: str = "latex"
     dvisvgm_path: str = "dvisvgm"
-    output_dir: str = "tmp"
+    # Rendered SVGs, kept across runs. Relative paths are taken from the
+    # project root. It must not be inside the site directory: zensical
+    # deletes that whenever a build or serve starts, also while another
+    # zensical process is rendering into it.
+    cache_dir: str = ".latex-math-cache"
+    # Snippets of one page rendered at the same time; 0 means one per CPU.
+    jobs: int = 0
 
 
 def _hash(tex: str) -> str:
@@ -80,21 +90,7 @@ def _namespace_svg_ids(svg_markup: str, prefix: str) -> str:
     return svg_markup
 
 
-def _render_to_svg(
-    tex_body: str,
-    pdflatex_preamble: str,
-    basename: str,
-    temp_output_dir: str,
-    latex_path: str,
-    dvisvgm_path: str,
-) -> str:
-    build_dir = os.path.join(temp_output_dir, basename)
-    svg_path = os.path.join(build_dir, basename + ".svg")
-    if os.path.exists(svg_path):
-        with open(svg_path, encoding="utf-8") as f:
-            return f.read()
-
-    env = r"""\documentclass{article}
+_TEX_TEMPLATE = r"""\documentclass{article}
 \usepackage{amsmath,amssymb}
 \setlength{\textwidth}{%spt}
 \usepackage[active,tightpage,align=middle]{preview}
@@ -107,9 +103,94 @@ def _render_to_svg(
 \end{preview}
 \end{document}
     """
-    tex = env % (_TEXT_WIDTH_PT, pdflatex_preamble, _MATH_FONT_PT, _MATH_FONT_PT, tex_body)
 
-    os.makedirs(build_dir, exist_ok=True)
+# Part of every cache key: bump it when the latex or dvisvgm invocation, or
+# the post-processing of their SVG, changes, so that cached SVGs are not
+# reused.
+_CACHE_VERSION = 1
+
+# SVGs this process has rendered or read, by cache key.
+_memo: dict[str, str] = {}
+_memo_lock = threading.Lock()
+
+
+def _render_to_svg(
+    tex_body: str,
+    pdflatex_preamble: str,
+    cache_dir: str,
+    latex_path: str,
+    dvisvgm_path: str,
+) -> str:
+    """Return the em-scaled SVG of `tex_body`, rendering it only when no
+    render (in this process, an earlier one or a concurrent one) has already
+    put it in `cache_dir`."""
+    tex = _TEX_TEMPLATE % (
+        _TEXT_WIDTH_PT,
+        pdflatex_preamble,
+        _MATH_FONT_PT,
+        _MATH_FONT_PT,
+        tex_body,
+    )
+    # Keyed on the whole document, so a different preamble, font size or text
+    # width gives a different entry. The cache trusts the hash: an entry is
+    # not checked against its key, as in other content-addressed caches.
+    # SHA-256 makes accidental collisions negligible and crafted ones
+    # infeasible.
+    key = hashlib.sha256(f"{_CACHE_VERSION}\0{tex}".encode("utf-8")).hexdigest()
+    basename = "latex-" + key
+
+    with _memo_lock:
+        if basename in _memo:
+            return _memo[basename]
+
+    # The disk cache only saves time; the result never depends on it. A file
+    # in it is complete (it is published with a single rename) and is never
+    # rewritten, so whatever is read is correct, and any failure to read or
+    # publish it falls back to rendering, or to not caching, instead of to an
+    # error. Such failures happen on Windows: a file that another process has
+    # just renamed into place, or that a virus scanner is inspecting, briefly
+    # cannot be opened.
+    svg_path = os.path.join(cache_dir, basename + ".svg")
+    try:
+        with open(svg_path, encoding="utf-8") as f:
+            svg_markup = f.read()
+    except OSError:
+        # Each render works in a directory of its own, so two processes that
+        # render the same snippet (`zensical build` next to a running
+        # `zensical serve`) never touch each other's .tex and .dvi files.
+        build_dir = tempfile.mkdtemp(prefix=basename + "-", dir=cache_dir)
+        try:
+            svg_markup = _run_latex_dvisvgm(
+                tex, basename, build_dir, latex_path, dvisvgm_path
+            )
+            # os.rename does not replace an existing file on Windows, so a
+            # published SVG is never rewritten while a reader has it open; if
+            # another process published the same SVG first, keep that one.
+            # (On POSIX the rename replaces the file atomically, which readers
+            # do not notice.)
+            try:
+                os.rename(os.path.join(build_dir, basename + ".svg"), svg_path)
+            except OSError:
+                pass
+        finally:
+            shutil.rmtree(build_dir, ignore_errors=True)
+
+    with _memo_lock:
+        _memo[basename] = svg_markup
+    return svg_markup
+
+
+def _run_latex_dvisvgm(
+    tex: str,
+    basename: str,
+    build_dir: str,
+    latex_path: str,
+    dvisvgm_path: str,
+) -> str:
+    """Typeset the document `tex` in the private directory `build_dir` and
+    leave the em-scaled SVG there as `<basename>.svg`; returns its markup."""
+    svg_path = os.path.join(build_dir, basename + ".svg")
+
     tex_file = os.path.join(build_dir, basename + ".tex")
     with open(tex_file, "w", encoding="utf-8") as f:
         f.write(tex)
@@ -209,17 +290,57 @@ def _extra_classes(info: str) -> list[str]:
     return [f"latex-math-block--{tag}" for tag in tags if _INFO_TAG_RE.match(tag)]
 
 
+_FENCED_MATH_RE: Pattern[str] = re.compile(
+    r"(^|\n)(?P<fence>```|~~~)\s*(?P<info>math\b[^\n]*)\n(?P<body>.*?)(?P=fence)[ \t]*(?:\n|$)",
+    re.DOTALL,
+)
+
+# Math is often wrapped across source lines by an editor/formatter, so a
+# single $...$ pair may span several lines. Uses negative lookaheads to
+# prevent matching across blank lines or unrelated dollar signs.
+_INLINE_MATH_RE: Pattern[str] = re.compile(r"\$((?:(?!\$)(?!\n[ \t]*\n)[\s\S])+?)\$")
+
+
+def _prerender(
+    md_text: str,
+    pdflatex_preamble: str,
+    cache_dir: str,
+    latex_path: str,
+    dvisvgm_path: str,
+    jobs: int,
+) -> None:
+    """Render every snippet of a page in parallel, so that the replacement
+    passes below find them in the memo.
+
+    Zensical hands pages to the extension one at a time, and a cold render
+    is one latex and one dvisvgm process, about two seconds on Windows, so
+    rendering a page's snippets one after the other dominates a build.
+    The subprocesses run outside the GIL, so threads are enough. This is
+    only an optimisation: a snippet it misses or fails on is rendered (and
+    its error reported) by the replacement passes as before.
+    """
+    bodies = [m.group("body").rstrip() for m in _FENCED_MATH_RE.finditer(md_text)]
+    rest = _FENCED_MATH_RE.sub("\n", md_text)
+    bodies += [f"${m.group(1).strip()}$" for m in _INLINE_MATH_RE.finditer(rest)]
+
+    def render(body: str) -> None:
+        try:
+            _render_to_svg(body, pdflatex_preamble, cache_dir, latex_path, dvisvgm_path)
+        except Exception:
+            pass
+
+    with ThreadPoolExecutor(max_workers=jobs) as pool:
+        list(pool.map(render, dict.fromkeys(bodies)))
+
+
 def _replace_fenced_math(
     md_text: str,
     pdflatex_preamble: str,
-    temp_output_dir: str,
+    cache_dir: str,
     latex_path: str,
     dvisvgm_path: str,
 ) -> str:
-    fence_re: Pattern[str] = re.compile(
-        r"(^|\n)(?P<fence>```|~~~)\s*(?P<info>math\b[^\n]*)\n(?P<body>.*?)(?P=fence)[ \t]*(?:\n|$)",
-        re.DOTALL,
-    )
+    fence_re = _FENCED_MATH_RE
 
     def repl(m: Match[str]) -> str:
         body = m.group("body").rstrip()
@@ -229,8 +350,7 @@ def _replace_fenced_math(
             svg_markup = _render_to_svg(
                 body,
                 pdflatex_preamble,
-                "latex-" + h,
-                temp_output_dir,
+                cache_dir,
                 latex_path,
                 dvisvgm_path,
             )
@@ -275,15 +395,12 @@ def _svg_baseline_offset(svg_markup: str) -> float:
 def _replace_display_math(
     md_text: str,
     pdflatex_preamble: str,
-    temp_output_dir: str,
+    cache_dir: str,
     latex_path: str,
     dvisvgm_path: str,
     placeholders: dict[str, str],
 ) -> str:
-    # Math is often wrapped across source lines by an editor/formatter, so a
-    # single $...$ pair may span several lines. Uses negative lookaheads to
-    # prevent matching across blank lines or unrelated dollar signs.
-    disp_re: Pattern[str] = re.compile(r"\$((?:(?!\$)(?!\n[ \t]*\n)[\s\S])+?)\$")
+    disp_re = _INLINE_MATH_RE
 
     def repl(m: Match[str]) -> str:
         body = f"${m.group(1).strip()}$"
@@ -292,8 +409,7 @@ def _replace_display_math(
             svg_markup = _render_to_svg(
                 body,
                 pdflatex_preamble,
-                "latex-" + h,
-                temp_output_dir,
+                cache_dir,
                 latex_path,
                 dvisvgm_path,
             )
@@ -331,17 +447,13 @@ class LatexMathPreprocessor(Preprocessor):
         super().__init__(md)
         self.config = config
 
-    def _temp_output_dir(self) -> str:
+    def _cache_dir(self) -> str:
+        root_dir = "."
         if _HAS_ZENSICAL:
             context = _ContextPreprocessor.from_markdown(self.md)  # type: ignore
             if context:
-                cfg = context.config
-                site_dir = cfg.get("site_dir", "site")
-                root_dir = cfg.get("root_dir", ".")
-                if not os.path.isabs(site_dir):
-                    site_dir = os.path.join(root_dir, site_dir)
-                return os.path.join(site_dir, self.config.output_dir)
-        return os.path.join("site", self.config.output_dir)
+                root_dir = context.config.get("root_dir", ".")
+        return os.path.join(root_dir, self.config.cache_dir)
 
     def run(self, lines: list[str]) -> list[str]:
         text = "\n".join(lines)
@@ -351,21 +463,29 @@ class LatexMathPreprocessor(Preprocessor):
         self.md._latex_svg_placeholders = placeholders  # type: ignore
 
         try:
-            temp_output_dir = self._temp_output_dir()
-            os.makedirs(temp_output_dir, exist_ok=True)
+            cache_dir = self._cache_dir()
+            os.makedirs(cache_dir, exist_ok=True)
 
             text, preamble = _extract_math_preamble(text)
+            _prerender(
+                text,
+                preamble,
+                cache_dir,
+                self.config.latex_path,
+                self.config.dvisvgm_path,
+                self.config.jobs or os.cpu_count() or 1,
+            )
             text = _replace_fenced_math(
                 text,
                 preamble,
-                temp_output_dir,
+                cache_dir,
                 self.config.latex_path,
                 self.config.dvisvgm_path,
             )
             text = _replace_display_math(
                 text,
                 preamble,
-                temp_output_dir,
+                cache_dir,
                 self.config.latex_path,
                 self.config.dvisvgm_path,
                 placeholders,

@@ -97,10 +97,21 @@ any container-width-dependent CSS.
 
 ## Configuration
  
-This plugin can be configured via the `mkdocs.yml` configuration file. There are
-some specific options for this plugin:
- 
- - 'dvisvgm_path': Path to the dvisvgm tool. Default: `dvisvgm`
- - 'latex_path': Path to the latex tool. Default: `latex`
- - 'asset_subdir': Subdirectory in the site output directory to store generated images
- - 'temp_dir': Directory to use for temporary files, if enabled will dump files for inspection. Default: system temp directory.
+The extension takes these options, set under `[project.markdown_extensions.latex_math]`
+in `zensical.toml`:
+
+ - `latex_path`: path to the latex tool. Default: `latex`.
+ - `dvisvgm_path`: path to the dvisvgm tool. Default: `dvisvgm`.
+ - `cache_dir`: directory for the rendered SVGs, relative to the project root.
+   Default: `.latex-math-cache`. It survives between runs, so add it to
+   `.gitignore`. Do not put it inside the site directory: zensical deletes
+   that when a build or serve starts.
+ - `jobs`: how many snippets are rendered at the same time. Default: `0`, one
+   per CPU. Zensical hands the extension one page at a time; when the first
+   page arrives, the snippets of every page in the docs directory are queued
+   to render in the background, behind those of the page being converted.
+
+Each snippet is typeset in a directory of its own inside `cache_dir`, which is
+removed afterwards, and the finished SVG is moved into the cache in one step.
+So a `zensical build` can run next to a `zensical serve`, and a render that is
+interrupted leaves no partial SVG behind.
